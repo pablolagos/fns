@@ -161,3 +161,52 @@ func TestUnbufferedEmptyResponseIsZeroLength(t *testing.T) {
 		}
 	}
 }
+
+// An empty write is not the end of a chunked body. A zero-length chunk IS the
+// last-chunk marker (RFC 9112 §7.1), so writing one for an empty Write ends the
+// message early: an HTTP/1.1 client stops reading there and takes everything
+// after it for trailers. Encoders write empty slices as a matter of course —
+// github.com/klauspost/compress/gzip does it on Close, right before the gzip
+// trailer — so the body came out truncated by exactly its final bytes.
+func TestUnbufferedEmptyWriteDoesNotEndChunkedBody(t *testing.T) {
+	t.Parallel()
+
+	h := func(ctx *RequestCtx) {
+		ctx.DisableBuffering()
+		defer ctx.CloseResponse() //nolint:errcheck
+		ctx.SetStatusCode(StatusOK)
+		ctx.SetContentType("text/plain")
+		_, _ = ctx.WriteString("hello")
+		if n, err := ctx.Write(nil); n != 0 || err != nil {
+			t.Errorf("empty write: n=%d err=%v, want 0, nil", n, err)
+		}
+		_, _ = ctx.Write([]byte{})
+		_, _ = ctx.WriteString(" world")
+	}
+
+	resp := serveRaw(t, h, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+
+	if !strings.HasSuffix(resp, "\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n") {
+		t.Fatalf("expecting the empty writes to leave no chunk behind, got:\n%q", resp)
+	}
+}
+
+// An empty write before any body still settles and sends the headers, as the
+// first write always has: it is how a handler opens a stream.
+func TestUnbufferedEmptyFirstWriteSendsHeaders(t *testing.T) {
+	t.Parallel()
+
+	h := func(ctx *RequestCtx) {
+		ctx.DisableBuffering()
+		defer ctx.CloseResponse() //nolint:errcheck
+		ctx.SetStatusCode(StatusOK)
+		_, _ = ctx.Write(nil)
+	}
+
+	resp := serveRaw(t, h, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+
+	if !strings.Contains(resp, "Transfer-Encoding: chunked") ||
+		!strings.HasSuffix(resp, "\r\n\r\n0\r\n\r\n") {
+		t.Fatalf("expecting headers and an empty chunked body, got:\n%q", resp)
+	}
+}

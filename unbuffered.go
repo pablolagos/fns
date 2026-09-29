@@ -83,7 +83,17 @@ func (uw *unbufferedWriter) Write(p []byte) (int, error) {
 	// it is the only thing that may be consulted here. Reading the protocol
 	// version again could contradict the headers already on the wire.
 	if uw.ctx.Response.Header.contentLength == -1 {
+		// An empty write has nothing to frame, and framing it anyway would be
+		// wrong: writeChunk turns it into the last-chunk marker (RFC 9112 §7.1),
+		// which ends the body right here and leaves every later byte to be read
+		// as trailers. io.Writer allows empty writes and encoders make them —
+		// klauspost/compress/gzip does, just before its trailer. The headers
+		// have promised chunked framing all the same, so Close still owes the
+		// real last chunk.
 		uw.bodyChunkStarted = true
+		if len(p) == 0 {
+			return 0, nil
+		}
 		err := writeChunk(uw.writer, p)
 		if err != nil {
 			return 0, err
