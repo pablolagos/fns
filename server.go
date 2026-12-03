@@ -230,6 +230,20 @@ type Server struct {
 	// By default response write timeout is unlimited.
 	WriteTimeout time.Duration
 
+	// WriteIdleTimeout is the longest a write of the response may wait for
+	// the client to take data. Unlike WriteTimeout it does not bound a
+	// response as a whole: the deadline is pushed forward before every write
+	// of at most 16 KB, so a large download to a slow client completes, a
+	// response that pauses between writes (server-sent events, long polls) is
+	// not cut, and only a client that stops reading — one that takes less
+	// than 16 KB in this long — is. A connection whose write timed out is
+	// closed: part of a response is already on the wire, so it cannot carry
+	// another one. Ignored when WriteTimeout, or the request's own
+	// RequestConfig.WriteTimeout, is set.
+	//
+	// By default it is unlimited.
+	WriteIdleTimeout time.Duration
+
 	// IdleTimeout is the maximum amount of time to wait for the
 	// next request when keep-alive is enabled. If IdleTimeout
 	// is zero, the value of ReadTimeout is used.
@@ -608,6 +622,13 @@ type RequestCtx struct {
 	s      *Server
 	c      net.Conn // HTTP/1 underlying net connection. In HTTP/2, c is always nil
 	fbr    firstByteReader
+
+	// idleWriter is what the response writer writes to when
+	// Server.WriteIdleTimeout is set.
+	idleWriter idleWriteConn
+	// hardWriteTimeout is set while the request has a WriteTimeout of its
+	// own (Server or RequestConfig), which WriteIdleTimeout must not replace.
+	hardWriteTimeout bool
 
 	timeoutResponse *Response
 	timeoutCh       chan struct{}
@@ -2373,6 +2394,7 @@ func (s *Server) serveConn(c net.Conn) (err error) {
 						writeTimeout = s.WriteTimeout
 					}
 				}
+				ctx.hardWriteTimeout = writeTimeout > 0
 				// read body
 				if s.StreamRequestBody {
 					err = ctx.Request.readBodyStream(br, maxRequestBodySize, s.GetOnly, !s.DisablePreParseMultipartForm)
@@ -2473,6 +2495,8 @@ func (s *Server) serveConn(c net.Conn) (err error) {
 		ctx.connID = connID
 		ctx.connRequestNum = connRequestNum
 		ctx.time = time.Now()
+
+		ctx.hardWriteTimeout = writeTimeout > 0
 
 		// If a client denies a request the handler should not be called
 		if continueReadingRequest {
@@ -2603,6 +2627,12 @@ func (s *Server) serveConn(c net.Conn) (err error) {
 		}
 
 	afterResponse:
+		if ctx.idleWriter.err != nil {
+			// WriteIdleTimeout cut this response and closed the connection:
+			// do not go on to requests the client had already pipelined.
+			err = ctx.idleWriter.err
+			break
+		}
 		if ctx.Request.bodyStream != nil {
 			if rs, ok := ctx.Request.bodyStream.(*requestStream); ok {
 				releaseRequestStream(rs)
@@ -2776,18 +2806,141 @@ func releaseReader(s *Server, r *bufio.Reader) {
 }
 
 func acquireWriter(ctx *RequestCtx) *bufio.Writer {
+	var dst io.Writer = ctx.c
+	if d := ctx.s.WriteIdleTimeout; d > 0 && ctx.s.WriteTimeout <= 0 {
+		// The bufio.Writer may be kept for every request on the connection,
+		// so whether a request's own WriteTimeout applies is decided on each
+		// write (hard), not here.
+		ctx.idleWriter = idleWriteConn{c: ctx.c, d: d, hard: &ctx.hardWriteTimeout}
+		dst = &ctx.idleWriter
+	}
 	v := ctx.s.writerPool.Get()
 	if v == nil {
 		n := ctx.s.WriteBufferSize
 		if n <= 0 {
 			n = defaultWriteBufferSize
 		}
-		return bufio.NewWriterSize(ctx.c, n)
+		return bufio.NewWriterSize(dst, n)
 	}
 	w := v.(*bufio.Writer)
-	w.Reset(ctx.c)
+	w.Reset(dst)
 	return w
 }
+
+// idleWriteChunk is the most written under one deadline by idleWriteConn: a
+// client must take this much per WriteIdleTimeout to keep the connection.
+// 16 KB is one TLS record.
+const idleWriteChunk = 16 * 1024
+
+// idleWriteConn is the connection as the response writer sees it when
+// Server.WriteIdleTimeout is set: before each write of at most idleWriteChunk
+// the write deadline is moved to d from now. It is moved only once an eighth
+// of d has gone by since it was last set, so it costs nothing on most writes;
+// a write therefore fails after between 7/8 of d and d without progress.
+//
+// A write that times out closes the connection. A *tls.Conn would refuse
+// every later write anyway, but a plain TCP one would not, and serveConn would
+// carry on with the next keep-alive request: its response would land inside
+// the body of the one that was cut, which the client still expects in full.
+type idleWriteConn struct {
+	c     net.Conn
+	d     time.Duration
+	until time.Time
+	// hard points at RequestCtx.hardWriteTimeout: while the current request
+	// has a WriteTimeout of its own, its deadline is left alone.
+	hard *bool
+	// err is the write timeout that cut the connection, if one did; serveConn
+	// stops there instead of serving requests already read from it.
+	err error
+}
+
+func (w *idleWriteConn) arm() {
+	if *w.hard {
+		w.until = time.Time{}
+		return
+	}
+	now := time.Now()
+	if w.until.Sub(now) > w.d-w.d/8 {
+		return
+	}
+	w.until = now.Add(w.d)
+	_ = w.c.SetWriteDeadline(w.until)
+}
+
+func (w *idleWriteConn) fail(err error) error {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() && !*w.hard {
+		_ = w.c.Close()
+		w.err = err
+	}
+	return err
+}
+
+func (w *idleWriteConn) Write(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > idleWriteChunk {
+			chunk = chunk[:idleWriteChunk]
+		}
+		w.arm()
+		n, err := w.c.Write(chunk)
+		written += n
+		if err != nil {
+			return written, w.fail(err)
+		}
+		p = p[n:]
+	}
+	return written, nil
+}
+
+// idleCopyBufPool holds the buffers ReadFrom copies through when it cannot
+// hand the reader to the connection.
+var idleCopyBufPool = sync.Pool{New: func() interface{} { b := make([]byte, 32*1024); return &b }}
+
+// ReadFrom keeps sendfile in use for a file sent over plain TCP, a chunk at a
+// time. Any other reader is copied through a pooled buffer: handing it to the
+// connection's ReadFrom a chunk at a time would allocate a copy buffer per
+// chunk.
+func (w *idleWriteConn) ReadFrom(r io.Reader) (int64, error) {
+	// A file, or part of one (a Range request): the connection may sendfile it.
+	file, limit := r, int64(-1)
+	if lr, ok := r.(*io.LimitedReader); ok {
+		file, limit = lr.R, lr.N
+	}
+	rf, ok := w.c.(io.ReaderFrom)
+	if _, isFile := file.(*os.File); !ok || !isFile {
+		bp := idleCopyBufPool.Get().(*[]byte)
+		defer idleCopyBufPool.Put(bp)
+		return io.CopyBuffer(idleWriteOnly{w}, r, *bp)
+	}
+	var total int64
+	for limit != 0 {
+		chunk := int64(idleWriteChunk)
+		if limit > 0 && limit < chunk {
+			chunk = limit
+		}
+		w.arm()
+		n, err := rf.ReadFrom(&io.LimitedReader{R: file, N: chunk})
+		total += n
+		if limit > 0 {
+			limit -= n
+			r.(*io.LimitedReader).N = limit
+		}
+		if err != nil {
+			return total, w.fail(err)
+		}
+		if n < chunk {
+			break
+		}
+	}
+	return total, nil
+}
+
+// idleWriteOnly hides idleWriteConn.ReadFrom from io.Copy.
+type idleWriteOnly struct{ w *idleWriteConn }
+
+func (o idleWriteOnly) Write(p []byte) (int, error) { return o.w.Write(p) }
 
 func releaseWriter(s *Server, w *bufio.Writer) {
 	s.writerPool.Put(w)
